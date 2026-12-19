@@ -687,6 +687,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
      */
     function activateUser(string memory userId) external isAuthorized {
         require(bytes(userId).length > 0, "Invalid userId");
+        _revertIfPendingWithdrawalReq(userId);
 
         LockupStats storage stats = userIdToLockupStats[userId];
 
@@ -752,7 +753,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     function updateUserIdToWalletAddress(
         string calldata userId,
         address walletAddress
-    ) external isAuthorized {
+    ) external isOwner {
         require(walletAddress != address(0), "Invalid wallet address");
         require(bytes(userId).length > 0, "Invalid userId");
         require(
@@ -787,6 +788,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             userIdToAmountNFTs[userId] != amountNFTs,
             "UserId already has this amountNFTs"
         );
+        _revertIfPendingWithdrawalReq(userId);
 
         // In case the userId is updated with a new amountNFTs, claimReward first with the current amountNFTs.
         // This ensures that any rewards accrued under the current amountNFTs are claimed before changing it.
@@ -819,6 +821,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             userIdToMembershipType[userId] != membershipType,
             "UserId already has this membership type"
         );
+        _revertIfPendingWithdrawalReq(userId);
 
         // In case the userId is updated with a new membership type, claimReward first with the current membership type.
         // This ensures that any rewards accrued under the current membership type are claimed before changing it.
@@ -1102,5 +1105,22 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     ) external view returns (bool) {
         address walletAddress = userIdToWalletAddress[userId];
         return walletAddress != address(0);
+    }
+
+    function _revertIfPendingWithdrawalReq(string memory userId) private view {
+        require(
+            hasPendingWithdrawalReq(userId) == false,
+            "Pending withdrawal request"
+        );
+    }
+
+    function hasPendingWithdrawalReq(
+        string memory userId
+    ) public view returns (bool) {
+        require(
+            userIdToWalletAddress[userId] != address(0),
+            "User ID not registered"
+        );
+        return (userIdToLockupStats[userId].withdrawReqTimeStamp > 0);
     }
 }
