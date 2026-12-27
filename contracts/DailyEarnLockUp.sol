@@ -83,6 +83,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     // This is used to track the lockup status for each walletAddress.
     mapping(string => LockupStats) public userIdToLockupStats;
 
+    // Store all userIds
+    string[] public userIdList;
+
     event EvtLockup(address indexed walletAddress, uint256 lockedAmount);
     event EvtWithdrawRequestSubmit(
         address indexed walletAddress,
@@ -96,7 +99,14 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         uint256 penaltyAmount,
         bool isImmediate
     );
-    event EvtClaim(address indexed walletAddress, uint256 earn);
+    event EvtClaimRewardFromLockupStats(
+        address indexed walletAddress,
+        uint256 earn
+    );
+    event EvtClaimRewardFromPendingWithdraw(
+        address indexed walletAddress,
+        uint256 earn
+    );
     event EvtUpdateUserIdToWalletAddress(string userId, address walletAddress);
     event EvtUpdateUserIdToMembershipType(
         string userId,
@@ -109,6 +119,18 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     event EvtUpdateConditionForMembershipType(
         MembershipType membershipType,
         LockupCondition lockupCondition
+    );
+    event EvtUpdatePerProjectCapForMembershipType(
+        MembershipType membershipType,
+        uint256 newPerProjectCap
+    );
+    event EvtUpdateStandardWithdrawalWaitForMembershipType(
+        MembershipType membershipType,
+        uint256 newStandardWithdrawalWait
+    );
+    event EvtUpdateRewardRateForMembershipType(
+        MembershipType membershipType,
+        uint256 newApr
     );
 
     event EvtSetTotalProjectsCap(uint256 totalProjectsCap);
@@ -127,9 +149,16 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         MembershipType membershipType,
         address walletAddress
     );
-    event EvtDeactivateUser(string userId);
+    event EvtDeactivateUser(string userId, address walletAddress);
     event EvtActivateUser(string userId);
     event EvtWithdrawByAdmin(address indexed recipient, uint256 amount);
+    event EvtClaimForAllUsers();
+    event EvtClaimForGivenUserIndex(
+        uint256 startIndex,
+        uint256 stopIndex,
+        uint256 userIdListLength
+    );
+    event EvtClaimForGivenUserList(string[] givenUserIdList);
 
     constructor(address _lockupToken, address _strategicReserveWallet) {
         require(_lockupToken != address(0), "Invalid token address");
@@ -304,7 +333,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
         // No reward for the locked amount that was set to zero after withdrawRequestSubmit.
         // Thus, only reward from the pending withdrawn amount that is the full locked amount.
-        _claimRewardFromLockupAndPendingWithdraw(userId, msg.sender);
+        _claimRewardFromPendingWithdraw(userId, msg.sender);
 
         // Always update lastTimeStamp to current time.
         userIdToLockupStats[userId].lastTimeStamp = block.timestamp;
@@ -436,59 +465,35 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     function claim() external whenNotPaused nonReentrant {
         string memory userId = _getUserId(msg.sender);
         require(!userIdToLockupStats[userId].deactivated, "User deactivated");
+        _revertIfPendingWithdrawalReq(userId);
         uint256 earn = _claimRewardFromLockupStats(userId, msg.sender);
         require(earn > 0, "Nothing to claim");
     }
 
     /**
-     * @notice Get the allowed earn amount from both lockedAmount and withdrawReqAmount that respects the perProjectCap controlled by membership type.
+     * @notice Get the allowed earn amount from withdrawReqAmount that respects the perProjectCap controlled by membership type.
      */
-    function getEarnAmountFromLockupAndPendingWithdraw(
+    function getEarnAmountFromPendingWithdraw(
         address walletAddress
     ) public view returns (uint256) {
         string memory userId = _getUserId(walletAddress);
         LockupStats memory stats = userIdToLockupStats[userId];
 
-        // Get earn from lockedAmount
-        (uint256 earnFromLockedAmount, ) = _getEarnAmount(
-            walletAddress,
-            stats.lockedAmount,
-            stats.lastTimeStamp
-        );
-
-        // Control the earn from withdrawReqAmount
-        uint256 withdrawReqAmountMaxAllowedToEarn;
         MembershipType membershipType = userIdToMembershipType[userId];
         LockupCondition
             memory membershipTypeCondition = membershipTypeToCondition[
                 membershipType
             ];
 
-        if (
-            earnFromLockedAmount > 0 &&
-            stats.lockedAmount >= membershipTypeCondition.perProjectCap
-        ) {
-            withdrawReqAmountMaxAllowedToEarn = 0;
-        } else {
-            withdrawReqAmountMaxAllowedToEarn =
-                membershipTypeCondition.perProjectCap -
-                stats.lockedAmount;
-        }
-
-        uint256 withdrawReqAmountAllowedToEarn = stats.withdrawReqAmount;
-        if (
-            withdrawReqAmountAllowedToEarn > withdrawReqAmountMaxAllowedToEarn
-        ) {
-            withdrawReqAmountAllowedToEarn = withdrawReqAmountMaxAllowedToEarn;
-        }
-
         (uint256 earnFromWithdrawReqAmount, ) = _getEarnAmount(
             walletAddress,
-            withdrawReqAmountAllowedToEarn,
+            stats.withdrawReqAmount > membershipTypeCondition.perProjectCap
+                ? membershipTypeCondition.perProjectCap
+                : stats.withdrawReqAmount,
             stats.withdrawReqTimeStamp
         );
 
-        return (earnFromLockedAmount + earnFromWithdrawReqAmount);
+        return earnFromWithdrawReqAmount;
     }
 
     /**
@@ -500,10 +505,18 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         string memory userId = _getUserId(walletAddress);
         LockupStats memory stats = userIdToLockupStats[userId];
 
+        MembershipType membershipType = userIdToMembershipType[userId];
+        LockupCondition
+            memory membershipTypeCondition = membershipTypeToCondition[
+                membershipType
+            ];
+
         return
             _getEarnAmount(
                 walletAddress,
-                stats.lockedAmount,
+                stats.lockedAmount > membershipTypeCondition.perProjectCap
+                    ? membershipTypeCondition.perProjectCap
+                    : stats.lockedAmount,
                 stats.lastTimeStamp
             );
     }
@@ -580,11 +593,33 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     }
 
     /**
+     * @dev Due to full withdrawal, possible to claim rewards from either pending withdrawal or lockup.
+     * @param userId The user ID.
+     */
+    function _claimRewardFromPendingWithdrawOrLockup(
+        string memory userId
+    ) private returns (uint256) {
+        if (userIdToLockupStats[userId].withdrawReqTimeStamp > 0) {
+            return
+                _claimRewardFromPendingWithdraw(
+                    userId,
+                    userIdToWalletAddress[userId]
+                );
+        } else {
+            return
+                _claimRewardFromLockupStats(
+                    userId,
+                    userIdToWalletAddress[userId]
+                );
+        }
+    }
+
+    /**
      * @dev Private function to claim allowed reward in case of withdrawal request cancel. It ensures that perProjectCap is respected.
      * @param userId The user ID.
      * @param walletAddress The walletAddress whose rewards are being claimed.
      */
-    function _claimRewardFromLockupAndPendingWithdraw(
+    function _claimRewardFromPendingWithdraw(
         string memory userId,
         address walletAddress
     ) private returns (uint256) {
@@ -593,14 +628,20 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             return 0;
         }
 
-        uint256 earn = getEarnAmountFromLockupAndPendingWithdraw(walletAddress);
+        LockupStats storage stats = userIdToLockupStats[userId];
+
+        if (stats.withdrawReqTimeStamp == 0 || stats.withdrawReqAmount == 0) {
+            return 0;
+        }
+
+        uint256 earn = getEarnAmountFromPendingWithdraw(walletAddress);
         if (earn > 0) {
-            LockupStats storage stats = userIdToLockupStats[userId];
             stats.lastTimeStamp = block.timestamp;
+            stats.withdrawReqTimeStamp = block.timestamp;
             stats.earnedAmount += earn;
 
             lockupToken.safeTransfer(walletAddress, earn);
-            emit EvtClaim(walletAddress, earn);
+            emit EvtClaimRewardFromPendingWithdraw(walletAddress, earn);
             return earn;
         } else {
             // If no earn, return 0.
@@ -623,18 +664,23 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             return 0;
         }
 
+        LockupStats storage stats = userIdToLockupStats[userId];
+
+        if (stats.lockedAmount == 0) {
+            return 0;
+        }
+
         (
             uint256 earn,
             uint256 timeElapsedSinceLastClaim
         ) = getEarnAmountFromLockupStats(walletAddress);
         if (earn > 0) {
             // Update lastTimeStamp to the timestamp rounded up to the last full day.
-            LockupStats storage stats = userIdToLockupStats[userId];
             stats.lastTimeStamp += timeElapsedSinceLastClaim;
             stats.earnedAmount += earn;
 
             lockupToken.safeTransfer(walletAddress, earn);
-            emit EvtClaim(walletAddress, earn);
+            emit EvtClaimRewardFromLockupStats(walletAddress, earn);
             return earn;
         } else {
             // If no earn, return 0.
@@ -655,12 +701,11 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         );
 
         // Auto send any accrued rewards before deactivation.
-        address walletAddress = userIdToWalletAddress[userId];
-        _claimRewardFromLockupAndPendingWithdraw(userId, walletAddress);
+        _claimRewardFromPendingWithdrawOrLockup(userId);
 
         userIdToLockupStats[userId].deactivated = true;
 
-        emit EvtDeactivateUser(userId);
+        emit EvtDeactivateUser(userId, userIdToWalletAddress[userId]);
     }
 
     /**
@@ -719,6 +764,8 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         walletAddressToUserId[walletAddress] = userId;
 
         userIdToMembershipType[userId] = membershipType;
+
+        userIdList.push(userId);
 
         emit EvtInitUserData(userId, membershipType, walletAddress);
     }
@@ -844,7 +891,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     }
 
     /**
-     * @notice Add a new membership type.
+     * @notice Update condition (e.g. reward rate) for an existing membership type.
      */
     function updateConditionForMembershipType(
         MembershipType membershipType,
@@ -862,10 +909,90 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         _revertIfInvalidLockupCondition(lockupCondition);
 
         membershipTypeToCondition[membershipType] = lockupCondition;
+
         emit EvtUpdateConditionForMembershipType(
             membershipType,
             lockupCondition
         );
+    }
+
+    function updatePerProjectCapForMembershipType(
+        MembershipType membershipType,
+        uint256 newPerProjectCap
+    ) external isOwner {
+        require(
+            membershipType != MembershipType.Unknown,
+            "Invalid mmembershipType"
+        );
+        require(
+            membershipTypeToCondition[membershipType].apr > 0,
+            "Membership type not yet initialized"
+        );
+
+        require(
+            newPerProjectCap >= PER_PROJECT_CAP_MIN &&
+                newPerProjectCap <= PER_PROJECT_CAP_MAX,
+            "Invalid per project cap"
+        );
+
+        membershipTypeToCondition[membershipType]
+            .perProjectCap = newPerProjectCap;
+
+        emit EvtUpdatePerProjectCapForMembershipType(
+            membershipType,
+            newPerProjectCap
+        );
+    }
+
+    function updateStandardWithdrawalWaitForMembershipType(
+        MembershipType membershipType,
+        uint256 newStandardWithdrawalWait
+    ) external isOwner {
+        require(
+            membershipType != MembershipType.Unknown,
+            "Invalid mmembershipType"
+        );
+        require(
+            membershipTypeToCondition[membershipType].apr > 0,
+            "Membership type not yet initialized"
+        );
+
+        require(
+            newStandardWithdrawalWait >= STANDARD_WITHDRAWAL_WAIT_MIN &&
+                newStandardWithdrawalWait <= STANDARD_WITHDRAWAL_WAIT_MAX,
+            "Invalid standard withdrawal wait"
+        );
+
+        membershipTypeToCondition[membershipType]
+            .standardWithdrawalWait = newStandardWithdrawalWait;
+
+        emit EvtUpdateStandardWithdrawalWaitForMembershipType(
+            membershipType,
+            newStandardWithdrawalWait
+        );
+    }
+
+    function updateRewardRateForMembershipType(
+        MembershipType membershipType,
+        uint256 newApr
+    ) external isOwner {
+        require(
+            membershipType != MembershipType.Unknown,
+            "Invalid mmembershipType"
+        );
+        require(
+            membershipTypeToCondition[membershipType].apr > 0,
+            "Membership type not yet initialized"
+        );
+
+        require(
+            newApr >= REWARD_RATE_MIN && newApr <= REWARD_RATE_MAX,
+            "Invalid reward rate"
+        );
+
+        membershipTypeToCondition[membershipType].apr = newApr;
+
+        emit EvtUpdateRewardRateForMembershipType(membershipType, newApr);
     }
 
     /**
@@ -919,67 +1046,49 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         emit EvtSetTotalProjectsCap(_totalProjectsCap);
     }
 
-    function updateCommonMinLockupAmount(
-        uint256 newMinLockupAmount
+    ///////////// 3 versions of the function claimForXyz() that only owner can use /////////////
+    ///////////////// to send rewards to all users before changing the reward rate //////////////
+    function claimForAllUsers() external isOwner {
+        // Subject to be failed if huge userIdList
+        for (uint256 i = 0; i < userIdList.length; i++) {
+            _claimRewardFromPendingWithdrawOrLockup(userIdList[i]);
+        }
+
+        emit EvtClaimForAllUsers();
+    }
+
+    // startIndex from 0
+    // stopIndex < userIdList.length
+    function claimForGivenUserIndex(
+        uint256 startIndex,
+        uint256 stopIndex
     ) external isOwner {
-        uint256 oldMinLockupAmount = membershipTypeToCondition[
-            MembershipType.SmartSteel
-        ].minLockupAmountPerTx;
+        require(startIndex < stopIndex, "Invalid index");
+        require(stopIndex < userIdList.length, "Invalid stop index");
 
-        membershipTypeToCondition[MembershipType.SmartSteel]
-            .minLockupAmountPerTx = newMinLockupAmount;
+        // Subject to be failed if huge loop cycle
+        for (uint256 i = startIndex; i <= stopIndex; i++) {
+            _claimRewardFromPendingWithdrawOrLockup(userIdList[i]);
+        }
 
-        membershipTypeToCondition[MembershipType.SmartBronze]
-            .minLockupAmountPerTx = newMinLockupAmount;
-
-        membershipTypeToCondition[MembershipType.SmartSilver]
-            .minLockupAmountPerTx = newMinLockupAmount;
-
-        membershipTypeToCondition[MembershipType.SmartGold]
-            .minLockupAmountPerTx = newMinLockupAmount;
-
-        membershipTypeToCondition[MembershipType.SmartPlatinum]
-            .minLockupAmountPerTx = newMinLockupAmount;
-
-        membershipTypeToCondition[MembershipType.SmartDiamond]
-            .minLockupAmountPerTx = newMinLockupAmount;
-
-        emit EvtUpdateCommonMinLockupAmount(
-            oldMinLockupAmount,
-            newMinLockupAmount
+        emit EvtClaimForGivenUserIndex(
+            startIndex,
+            stopIndex,
+            userIdList.length
         );
     }
 
-    function updateCommonWithdrawPeriod(
-        uint256 newWithdrawPeriodInSeconds
+    function claimForGivenUserList(
+        string[] memory givenUserIdList
     ) external isOwner {
-        uint256 oldWithdrawPeriodInSeconds = membershipTypeToCondition[
-            MembershipType.SmartSteel
-        ].standardWithdrawalWait;
+        // Subject to be failed if huge givenUserIdList
+        for (uint256 i = 0; i < givenUserIdList.length; i++) {
+            _claimRewardFromPendingWithdrawOrLockup(givenUserIdList[i]);
+        }
 
-        membershipTypeToCondition[MembershipType.SmartSteel]
-            .standardWithdrawalWait = newWithdrawPeriodInSeconds;
-
-        membershipTypeToCondition[MembershipType.SmartBronze]
-            .standardWithdrawalWait = newWithdrawPeriodInSeconds;
-
-        membershipTypeToCondition[MembershipType.SmartSilver]
-            .standardWithdrawalWait = newWithdrawPeriodInSeconds;
-
-        membershipTypeToCondition[MembershipType.SmartGold]
-            .standardWithdrawalWait = newWithdrawPeriodInSeconds;
-
-        membershipTypeToCondition[MembershipType.SmartPlatinum]
-            .standardWithdrawalWait = newWithdrawPeriodInSeconds;
-
-        membershipTypeToCondition[MembershipType.SmartDiamond]
-            .standardWithdrawalWait = newWithdrawPeriodInSeconds;
-
-        emit EvtUpdateCommonWithdrawPeriod(
-            oldWithdrawPeriodInSeconds,
-            newWithdrawPeriodInSeconds
-        );
+        emit EvtClaimForGivenUserList(givenUserIdList);
     }
+    ////////////////////////////////////////////////////
 
     ///////////////////// Getter ///////////////////////
 
@@ -1099,5 +1208,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         require(walletAddress != address(0), "Invalid wallet address");
         string memory userId = walletAddressToUserId[walletAddress];
         return hasPendingWithdrawalReq(userId);
+    }
+
+    function userIdListLength() external view returns (uint256) {
+        return userIdList.length;
     }
 }
