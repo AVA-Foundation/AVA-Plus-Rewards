@@ -40,7 +40,6 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     }
 
     struct LockupCondition {
-        uint256 minLockupAmountPerTx;
         uint256 perProjectCap;
         uint256 standardWithdrawalWait; // in seconds
         uint256 apr; // 50 means 5% or 75 means 7.5%
@@ -60,7 +59,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         uint256 earnedAmount;
         // true if user deactivated
         bool deactivated;
-        // Timestamp of the last lockup (i.e. deposit) action
+        // Timestamp of the last lockup action (i.e. deposit) for penalty calculation
         uint256 lastLockupTimeStamp;
     }
 
@@ -151,7 +150,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     );
     event EvtDeactivateUser(string userId, address walletAddress);
     event EvtActivateUser(string userId);
-    event EvtWithdrawByAdmin(address indexed recipient, uint256 amount);
+    event EvtWithdrawEmergency(address indexed recipient, uint256 amount);
     event EvtClaimForAllUsers();
     event EvtClaimForGivenUserIndex(
         uint256 startIndex,
@@ -176,7 +175,6 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         membershipTypeToCondition[
             MembershipType.SmartDiamond
         ] = LockupCondition({
-            minLockupAmountPerTx: 0,
             perProjectCap: PER_PROJECT_CAP_MIN,
             standardWithdrawalWait: STANDARD_WITHDRAWAL_WAIT_MIN,
             apr: REWARD_RATE_MIN
@@ -209,10 +207,6 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         LockupCondition memory condition = membershipTypeToCondition[
             membershipType
         ];
-        require(
-            lockedAmount >= condition.minLockupAmountPerTx,
-            "lockedAmount less than minLockupAmountPerTx"
-        );
 
         require(
             lockedAmount + userIdToLockupStats[userId].lockedAmount <=
@@ -346,8 +340,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     }
 
     /**
-     * @notice This function allows the user to withdraw the pending requested amount after the minimum withdrawal period has passed. It also supports immediate withdrawal that will settle any pending withdrawal req.
-     * Any rewards up to the withdrawal point are claimed based on the current locked amount.
+     * @notice This function allows the user to withdraw the pending requested amount after the minimum withdrawal period has passed.
+     * It also supports immediate withdrawal that will settle any pending withdrawal req.
+     * Any accrued rewards are paid out based on the current locked amount.
      */
     function withdraw(bool isImmediate) external nonReentrant {
         string memory userId = _getUserId(msg.sender);
@@ -356,12 +351,8 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
         if (!isImmediate) {
             require(
-                stats.withdrawReqAmount > 0,
-                "Null pending withdrawal request amount"
-            );
-            require(
-                stats.withdrawReqTimeStamp > 0,
-                "No pending withdrawal request exists"
+                stats.withdrawReqAmount > 0 && stats.withdrawReqTimeStamp > 0,
+                "No pending withdrawal request"
             );
 
             LockupCondition memory condition = getLockupCondition(msg.sender);
@@ -369,9 +360,10 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
                 block.timestamp >=
                     stats.withdrawReqTimeStamp +
                         condition.standardWithdrawalWait,
-                "Minimum withdrawal wait period not met"
+                "Withdrawal wait period not over"
             );
 
+            _claimRewardFromPendingWithdraw(userId, msg.sender);
             withdrawAmount = stats.withdrawReqAmount;
 
             // clear the pending withdrawal req
@@ -379,6 +371,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             stats.withdrawReqAmount = 0;
         } else {
             if (hasPendingWithdrawalReq(userId)) {
+                _claimRewardFromPendingWithdraw(userId, msg.sender);
                 withdrawAmount = stats.withdrawReqAmount;
 
                 // clear the pending withdrawal req
@@ -396,7 +389,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         totalLockedAmount -= withdrawAmount;
 
         // Calculate penalty amount
-        uint256 penaltyRate = calculatePenaltyRate(stats.lastTimeStamp);
+        uint256 penaltyRate = calculatePenaltyRate(stats.lastLockupTimeStamp);
 
         if (isImmediate) {
             penaltyRate += immediateWithdrawalFee;
@@ -407,6 +400,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
         lockupToken.safeTransfer(strategicReserveWallet, penaltyAmount);
         lockupToken.safeTransfer(msg.sender, withdrawAmount - penaltyAmount);
+
+        stats.lastLockupTimeStamp = 0;
+        stats.lastTimeStamp = 0;
 
         emit EvtWithdraw(
             msg.sender,
@@ -460,7 +456,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     }
 
     /**
-     * @notice Claim all accumulated rewards.
+     * @notice Claim all accumulated rewards. If pending withdrawal, only possible to get rewards via cancelling the withdrawal.
      */
     function claim() external whenNotPaused nonReentrant {
         string memory userId = _getUserId(msg.sender);
@@ -470,36 +466,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         require(earn > 0, "Nothing to claim");
     }
 
-    /**
-     * @notice Get the allowed earn amount from withdrawReqAmount that respects the perProjectCap controlled by membership type.
-     */
-    function getEarnAmountFromPendingWithdraw(
-        address walletAddress
-    ) public view returns (uint256) {
-        string memory userId = _getUserId(walletAddress);
-        LockupStats memory stats = userIdToLockupStats[userId];
-
-        MembershipType membershipType = userIdToMembershipType[userId];
-        LockupCondition
-            memory membershipTypeCondition = membershipTypeToCondition[
-                membershipType
-            ];
-
-        (uint256 earnFromWithdrawReqAmount, ) = _getEarnAmount(
-            walletAddress,
-            stats.withdrawReqAmount > membershipTypeCondition.perProjectCap
-                ? membershipTypeCondition.perProjectCap
-                : stats.withdrawReqAmount,
-            stats.withdrawReqTimeStamp
-        );
-
-        return earnFromWithdrawReqAmount;
-    }
-
-    /**
-     * @notice Based on the current LockupStats, get earn amount and the number of elapsed seconds since last time for a given walletAddress.
-     */
-    function getEarnAmountFromLockupStats(
+    function getRewardFromPendingWithdraw(
         address walletAddress
     ) public view returns (uint256, uint256) {
         string memory userId = _getUserId(walletAddress);
@@ -512,29 +479,34 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             ];
 
         return
-            _getEarnAmount(
+            _getReward(
+                walletAddress,
+                stats.withdrawReqAmount > membershipTypeCondition.perProjectCap
+                    ? membershipTypeCondition.perProjectCap
+                    : stats.withdrawReqAmount,
+                stats.withdrawReqTimeStamp
+            );
+    }
+
+    function getRewardFromLockupStats(
+        address walletAddress
+    ) public view returns (uint256, uint256) {
+        string memory userId = _getUserId(walletAddress);
+        LockupStats memory stats = userIdToLockupStats[userId];
+
+        MembershipType membershipType = userIdToMembershipType[userId];
+        LockupCondition
+            memory membershipTypeCondition = membershipTypeToCondition[
+                membershipType
+            ];
+
+        return
+            _getReward(
                 walletAddress,
                 stats.lockedAmount > membershipTypeCondition.perProjectCap
                     ? membershipTypeCondition.perProjectCap
                     : stats.lockedAmount,
                 stats.lastTimeStamp
-            );
-    }
-
-    /**
-     * @notice Based on the pending withdraw request, get earn amount and the number of elapsed seconds since withdraw request time for a given walletAddress.
-     */
-    function getEarnAmountFromWithdrawRequest(
-        address walletAddress
-    ) public view returns (uint256, uint256) {
-        string memory userId = _getUserId(walletAddress);
-        LockupStats memory stats = userIdToLockupStats[userId];
-
-        return
-            _getEarnAmount(
-                walletAddress,
-                stats.withdrawReqAmount,
-                stats.withdrawReqTimeStamp
             );
     }
 
@@ -559,7 +531,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     /**
      * @notice Get claimable amount and the number of elapsed days since last time for a given walletAddress.
      */
-    function _getEarnAmount(
+    function _getReward(
         address walletAddress,
         uint256 lockedAmount,
         uint256 lastTimeStamp
@@ -634,7 +606,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             return 0;
         }
 
-        uint256 earn = getEarnAmountFromPendingWithdraw(walletAddress);
+        (uint256 earn, ) = getRewardFromPendingWithdraw(walletAddress);
         if (earn > 0) {
             stats.lastTimeStamp = block.timestamp;
             stats.withdrawReqTimeStamp = block.timestamp;
@@ -673,7 +645,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         (
             uint256 earn,
             uint256 timeElapsedSinceLastClaim
-        ) = getEarnAmountFromLockupStats(walletAddress);
+        ) = getRewardFromLockupStats(walletAddress);
         if (earn > 0) {
             // Update lastTimeStamp to the timestamp rounded up to the last full day.
             stats.lastTimeStamp += timeElapsedSinceLastClaim;
@@ -829,18 +801,48 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         emit EvtUpdateUserIdToMembershipType(userId, membershipType);
     }
 
-    function withdrawByAdmin(
-        address recipient,
-        uint256 amount
-    ) external isOwner {
+    function _withdraw(address recipient, uint256 amount) private {
         require(amount > 0, "Invalid amount");
         require(totalLockedAmount >= amount, "Insufficient locked amount");
         require(recipient != address(0), "Invalid recipient address");
 
         totalLockedAmount -= amount;
         lockupToken.safeTransfer(recipient, amount);
+    }
 
-        emit EvtWithdrawByAdmin(recipient, amount);
+    /**
+     * @notice Multisig owner can withdraw full principal together with its accrued rewards to the rightful recipient.
+     */
+    function withdrawEmergency(address recipient) external isOwner {
+        require(
+            isWalletAddressRegistered(recipient),
+            "Recipient wallet not registered"
+        );
+
+        string memory userId = walletAddressToUserId[recipient];
+        LockupStats storage stats = userIdToLockupStats[userId];
+        uint256 withdrawAmount;
+
+        if (hasPendingWithdrawalReq(userId)) {
+            _claimRewardFromPendingWithdraw(userId, recipient);
+            withdrawAmount = stats.withdrawReqAmount;
+
+            // clear the pending withdrawal req
+            stats.withdrawReqTimeStamp = 0;
+            stats.withdrawReqAmount = 0;
+        } else {
+            _claimRewardFromLockupStats(userId, recipient);
+
+            withdrawAmount = stats.lockedAmount;
+            stats.lockedAmount = 0;
+        }
+
+        _withdraw(recipient, withdrawAmount);
+
+        stats.lastLockupTimeStamp = 0;
+        stats.lastTimeStamp = 0;
+
+        emit EvtWithdrawEmergency(recipient, withdrawAmount);
     }
 
     function _revertIfInvalidLockupCondition(
@@ -916,6 +918,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         );
     }
 
+    /**
+     * @notice Update per project cap for an existing membership type.
+     */
     function updatePerProjectCapForMembershipType(
         MembershipType membershipType,
         uint256 newPerProjectCap
@@ -944,6 +949,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         );
     }
 
+    /**
+     * @notice Update standard withdrawal wait for an existing membership type.
+     */
     function updateStandardWithdrawalWaitForMembershipType(
         MembershipType membershipType,
         uint256 newStandardWithdrawalWait
@@ -972,6 +980,13 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         );
     }
 
+    /**
+     * @notice Update reward rate for an existing membership type.
+     *
+     * Before executing this function, one of the 3 versions of the function claimForXyz(),
+     * must be executed successfully in advance.
+     * To ensure that rate chang applies from that moment and never alters rewards already earned.
+     */
     function updateRewardRateForMembershipType(
         MembershipType membershipType,
         uint256 newApr
@@ -1125,7 +1140,6 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         if (bytes(userId).length == 0) {
             return
                 LockupCondition({
-                    minLockupAmountPerTx: 0,
                     perProjectCap: 0,
                     standardWithdrawalWait: 0,
                     apr: 0
@@ -1173,7 +1187,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
     function isWalletAddressRegistered(
         address walletAddress
-    ) external view returns (bool) {
+    ) public view returns (bool) {
         string memory userId = walletAddressToUserId[walletAddress];
         return bytes(userId).length > 0;
     }
@@ -1212,5 +1226,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
     function userIdListLength() external view returns (uint256) {
         return userIdList.length;
+    }
+
+    function currentTokenBalance() external view returns (uint256) {
+        return lockupToken.balanceOf(address(this));
     }
 }
