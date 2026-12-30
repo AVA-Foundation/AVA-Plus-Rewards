@@ -462,8 +462,24 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         string memory userId = _getUserId(msg.sender);
         require(!userIdToLockupStats[userId].deactivated, "User deactivated");
         _revertIfPendingWithdrawalReq(userId);
-        uint256 earn = _claimRewardFromLockupStats(userId, msg.sender);
-        require(earn > 0, "Nothing to claim");
+        _claimRewardFromLockupStats(userId, msg.sender);
+    }
+
+    function getRewardFromPendingWithdrawOrLockup(
+        string memory userId
+    ) public view returns (uint256) {
+        // If pending withdrawal
+        if (userIdToLockupStats[userId].withdrawReqTimeStamp > 0) {
+            (uint256 earn, ) = getRewardFromPendingWithdraw(
+                userIdToWalletAddress[userId]
+            );
+            return earn;
+        } else {
+            (uint256 earn, ) = getRewardFromLockupStats(
+                userIdToWalletAddress[userId]
+            );
+            return earn;
+        }
     }
 
     function getRewardFromPendingWithdraw(
@@ -720,6 +736,10 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         require(
             membershipType != MembershipType.Unknown,
             "Invalid mmembershipType"
+        );
+        require(
+            membershipTypeToCondition[membershipType].apr > 0,
+            "Membership type not yet initialized"
         );
 
         require(
@@ -1072,6 +1092,16 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         emit EvtClaimForAllUsers();
     }
 
+    function getClaimAmountForAllUsers() external view returns (uint256) {
+        uint256 totalClaim = 0;
+        // Subject to be failed if huge userIdList
+        for (uint256 i = 0; i < userIdList.length; i++) {
+            totalClaim += getRewardFromPendingWithdrawOrLockup(userIdList[i]);
+        }
+
+        return totalClaim;
+    }
+
     // startIndex from 0
     // stopIndex < userIdList.length
     function claimForGivenUserIndex(
@@ -1093,6 +1123,21 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         );
     }
 
+    // startIndex from 0
+    // stopIndex < userIdList.length
+    function getClaimAmountForGivenUserIndex(
+        uint256 startIndex,
+        uint256 stopIndex
+    ) external view returns (uint256) {
+        uint256 totalClaim = 0;
+        // Subject to be failed if huge loop cycle
+        for (uint256 i = startIndex; i <= stopIndex; i++) {
+            totalClaim += getRewardFromPendingWithdrawOrLockup(userIdList[i]);
+        }
+
+        return totalClaim;
+    }
+
     function claimForGivenUserList(
         string[] memory givenUserIdList
     ) external isOwner {
@@ -1103,6 +1148,21 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
         emit EvtClaimForGivenUserList(givenUserIdList);
     }
+
+    function getClaimAmountForGivenUserList(
+        string[] memory givenUserIdList
+    ) external view returns (uint256) {
+        uint256 totalClaim = 0;
+        // Subject to be failed if huge givenUserIdList
+        for (uint256 i = 0; i < givenUserIdList.length; i++) {
+            totalClaim += getRewardFromPendingWithdrawOrLockup(
+                givenUserIdList[i]
+            );
+        }
+
+        return totalClaim;
+    }
+
     ////////////////////////////////////////////////////
 
     ///////////////////// Getter ///////////////////////
@@ -1199,6 +1259,12 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         return walletAddress != address(0);
     }
 
+    function isMembershipTypeSupported(
+        MembershipType membershipType
+    ) external view returns (bool) {
+        return membershipTypeToCondition[membershipType].apr > 0;
+    }
+
     function _revertIfPendingWithdrawalReq(string memory userId) private view {
         require(
             hasPendingWithdrawalReq(userId) == false,
@@ -1230,5 +1296,10 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
     function currentTokenBalance() external view returns (uint256) {
         return lockupToken.balanceOf(address(this));
+    }
+
+    // Total amount of the claimed tokens
+    function claimedTokenAmount() external view returns (uint256) {
+        return totalLockedAmount - lockupToken.balanceOf(address(this));
     }
 }
