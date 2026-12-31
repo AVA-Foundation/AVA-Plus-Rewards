@@ -604,7 +604,7 @@ describe("DailyEarnLockUp", function () {
         dailyEarnLockUpContract.connect(user1).withdrawRequestSubmit(),
       )
         .to.emit(dailyEarnLockUpContract, "EvtWithdrawRequestSubmit")
-        .withArgs(user1.address, 0n); // The contract emits stats.lockedAmount after setting it to zero.
+        .withArgs(user1.address, toWei(1_000));
 
       const stats = await dailyEarnLockUpContract.getLockupStats(user1.address);
       expect(stats.lockedAmount).to.equal(0n);
@@ -1355,7 +1355,7 @@ describe("DailyEarnLockUp", function () {
       await register("bob", user2);
 
       await expect(
-        dailyEarnLockUpContract.claimForGivenUserIndex(0, 0),
+        dailyEarnLockUpContract.claimForGivenUserIndex(1, 0),
       ).to.be.revertedWith("Invalid index");
       await expect(
         dailyEarnLockUpContract.claimForGivenUserIndex(0, 2),

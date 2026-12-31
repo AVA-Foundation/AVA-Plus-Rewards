@@ -88,7 +88,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     event EvtLockup(address indexed walletAddress, uint256 lockedAmount);
     event EvtWithdrawRequestSubmit(
         address indexed walletAddress,
-        uint256 requestedAmount
+        uint256 withdrawnAmount
     );
     event EvtWithdrawRequestCancel(address indexed walletAddress);
 
@@ -310,7 +310,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         stats.withdrawReqAmount = stats.lockedAmount;
         stats.lockedAmount = 0;
 
-        emit EvtWithdrawRequestSubmit(msg.sender, stats.lockedAmount);
+        emit EvtWithdrawRequestSubmit(msg.sender, stats.withdrawReqAmount);
     }
 
     /**
@@ -468,6 +468,10 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     function getRewardFromPendingWithdrawOrLockup(
         string memory userId
     ) public view returns (uint256) {
+        require(
+            userIdToWalletAddress[userId] != address(0),
+            "User ID not registered"
+        );
         // If pending withdrawal
         if (userIdToLockupStats[userId].withdrawReqTimeStamp > 0) {
             (uint256 earn, ) = getRewardFromPendingWithdraw(
@@ -681,11 +685,17 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     /**
      * @notice Deactivate user, but still keep the user data.
      */
-    function deactivateUser(string memory userId) external isAuthorized {
+    function deactivateUser(
+        string memory userId
+    ) external isAuthorized nonReentrant {
         require(bytes(userId).length > 0, "Invalid userId");
         require(
             userIdToLockupStats[userId].deactivated == false,
             "userId already deactivated"
+        );
+        require(
+            userIdToWalletAddress[userId] != address(0),
+            "User ID not registered"
         );
 
         // Auto send any accrued rewards before deactivation.
@@ -706,6 +716,10 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         LockupStats storage stats = userIdToLockupStats[userId];
 
         require(stats.deactivated == true, "userId already activated");
+        require(
+            userIdToWalletAddress[userId] != address(0),
+            "User ID not registered"
+        );
 
         stats.deactivated = false;
 
@@ -788,12 +802,12 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     }
 
     /**
-     * @notice Update the membership type for a specific user ID upon detecting user membership change.
+     * @notice Update the membership type for a specific user ID.
      */
     function updateUserIdToMembershipType(
         string memory userId,
         MembershipType membershipType
-    ) external isOwner {
+    ) external isOwner nonReentrant {
         require(bytes(userId).length > 0, "Invalid userId");
         require(
             membershipType != MembershipType.Unknown,
@@ -808,6 +822,10 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
             "UserId already has this membership type"
         );
         _revertIfPendingWithdrawalReq(userId);
+        require(
+            membershipTypeToCondition[membershipType].apr > 0,
+            "Membership type not yet initialized"
+        );
 
         // In case the userId is updated with a new membership type, claimReward first with the current membership type.
         // This ensures that any rewards accrued under the current membership type are claimed before changing it.
@@ -833,7 +851,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     /**
      * @notice Multisig owner can withdraw full principal together with its accrued rewards to the rightful recipient.
      */
-    function withdrawEmergency(address recipient) external isOwner {
+    function withdrawEmergency(
+        address recipient
+    ) external isOwner nonReentrant {
         require(
             isWalletAddressRegistered(recipient),
             "Recipient wallet not registered"
@@ -1083,7 +1103,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
     ///////////// 3 versions of the function claimForXyz() that only owner can use /////////////
     ///////////////// to send rewards to all users before changing the reward rate //////////////
-    function claimForAllUsers() external isOwner {
+    function claimForAllUsers() external isOwner nonReentrant {
         // Subject to be failed if huge userIdList
         for (uint256 i = 0; i < userIdList.length; i++) {
             _claimRewardFromPendingWithdrawOrLockup(userIdList[i]);
@@ -1107,8 +1127,8 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
     function claimForGivenUserIndex(
         uint256 startIndex,
         uint256 stopIndex
-    ) external isOwner {
-        require(startIndex < stopIndex, "Invalid index");
+    ) external isOwner nonReentrant {
+        require(startIndex <= stopIndex, "Invalid index");
         require(stopIndex < userIdList.length, "Invalid stop index");
 
         // Subject to be failed if huge loop cycle
@@ -1129,6 +1149,9 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
         uint256 startIndex,
         uint256 stopIndex
     ) external view returns (uint256) {
+        require(startIndex <= stopIndex, "Invalid index");
+        require(stopIndex < userIdList.length, "Invalid stop index");
+
         uint256 totalClaim = 0;
         // Subject to be failed if huge loop cycle
         for (uint256 i = startIndex; i <= stopIndex; i++) {
@@ -1140,7 +1163,7 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
     function claimForGivenUserList(
         string[] memory givenUserIdList
-    ) external isOwner {
+    ) external isOwner nonReentrant {
         // Subject to be failed if huge givenUserIdList
         for (uint256 i = 0; i < givenUserIdList.length; i++) {
             _claimRewardFromPendingWithdrawOrLockup(givenUserIdList[i]);
@@ -1296,10 +1319,5 @@ contract DailyEarnLockUp is OwnPauseAuth, ReentrancyGuard {
 
     function currentTokenBalance() external view returns (uint256) {
         return lockupToken.balanceOf(address(this));
-    }
-
-    // Total amount of the claimed tokens
-    function claimedTokenAmount() external view returns (uint256) {
-        return totalLockedAmount - lockupToken.balanceOf(address(this));
     }
 }
